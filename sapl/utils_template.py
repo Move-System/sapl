@@ -113,6 +113,17 @@ def criar_documento_com_template(tipo_conteudo, tipo_especifico, dados):
             '{tipo}': tipo_display,
             '{data}': data_atual,
         }
+        # Marcações que outra plataforma preenche (app do AMU, AB#1613): aqui
+        # saem em branco, senão o operador veria "{justificativa}" cru no texto.
+        # As cinco acima continuam com o valor de sempre (setdefault). Só
+        # proposição: os demais tipos seguem exatamente como antes.
+        if tipo_conteudo == 'proposicao':
+            try:
+                from sapl.variaveis_template import marcacoes_do_documento
+                for codigo in marcacoes_do_documento(doc):
+                    placeholders.setdefault('{%s}' % codigo, '')
+            except Exception as e:  # nunca impedir a criação do documento
+                logger.warning(f"Marcações do template {template.pk}: {e}")
 
         # Substitui placeholders nos parágrafos
         for paragraph in doc.paragraphs:

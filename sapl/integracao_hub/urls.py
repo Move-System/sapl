@@ -12,6 +12,9 @@ from .views import (AssinaturasConcluidasPollView,
                     ProposicoesRecebidasPollView,
                     RecepcaoAssinaturaView,
                     RecepcaoProposicaoView,
+                    TemplateArquivoView,
+                    TemplatesProposicaoPollView,
+                    TemplatesProposicaoView,
                     TramitacoesPollView)
 
 urlpatterns = [
@@ -58,6 +61,18 @@ urlpatterns = [
     url(r'^api/integracao/assinaturas/$',
         RecepcaoAssinaturaView.as_view(),
         name='integracao_hub_recepcao_assinatura'),
+
+    url(r'^api/integracao/poll/templates-proposicao/$',
+        TemplatesProposicaoPollView.as_view(),
+        name='integracao_hub_poll_templates_proposicao'),
+
+    url(r'^api/integracao/templates-proposicao/$',
+        TemplatesProposicaoView.as_view(),
+        name='integracao_hub_templates_proposicao'),
+
+    url(r'^api/integracao/templates-proposicao/(?P<template_id>\d+)/arquivo/$',
+        TemplateArquivoView.as_view(),
+        name='integracao_hub_template_arquivo'),
 
     url(r'^api/integracao/reconciliacao/$',
         InventarioView.as_view(),
