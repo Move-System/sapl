@@ -242,3 +242,35 @@ def template_onlyoffice_editor(request, pk):
     }
 
     return render(request, 'onlyoffice/onlyoffice_editor.html', context)
+
+
+@login_required
+@permission_required('base.change_documenttemplate', raise_exception=True)
+@require_http_methods(["POST"])
+def template_variaveis_salvar(request, pk):
+    """Grava o que é obrigatório e a ajuda de cada marcação do template
+    (AB#1613). Só as marcações que estão no arquivo agora: a de uma versão
+    anterior do arquivo sai da configuração junto."""
+    from sapl import variaveis_template as vt
+
+    template = get_object_or_404(DocumentTemplate, pk=pk)
+    detalhe = reverse('sapl.base:documenttemplate_detail', kwargs={'pk': pk})
+    try:
+        marcacoes = vt.marcacoes_do_template(template)
+    except Exception as e:
+        logger.warning(f"Template {pk} ilegível ao salvar variáveis: {e}")
+        messages.error(request, 'Não foi possível ler o arquivo do template.')
+        return redirect(detalhe)
+
+    template.variaveis = {
+        codigo: {
+            'obrigatoria': request.POST.get(f'obrigatoria_{codigo}') == 'on',
+            'ajuda': (request.POST.get(f'ajuda_{codigo}') or '').strip()[:300],
+        }
+        for codigo in marcacoes
+    }
+    # update_fields: só a configuração e a data — o resto do cadastro fica como
+    # está. O save avisa a integração (receiver do integracao_hub).
+    template.save(update_fields=['variaveis', 'data_modificacao'])
+    messages.success(request, 'Variáveis do template salvas.')
+    return redirect(detalhe)
