@@ -658,3 +658,63 @@ class RecepcaoAssinaturaView(IntegracaoHubView):
     def _erro(self, detalhe):
         return Response({'detalhe': detalhe},
                         status=status.HTTP_422_UNPROCESSABLE_ENTITY)
+
+
+class TemplatesProposicaoView(IntegracaoHubView):
+    """Template de cada tipo de proposição, para outra plataforma montar o
+    mesmo documento (AB#1613).
+
+    Fotografia, não cursor: devolve todos os tipos de uma vez (ou só `?tipo=`),
+    o que cobre a carga inicial de uma Câmara e a recarga quando for preciso.
+    O aviso de mudança é o poll `templates-proposicao`; a versão de cada tipo é
+    o id da última mudança que o afetou. O SAPL só diz o que tem e não conhece
+    o tipo do outro lado (spec §1, princípio 2).
+    """
+
+    def get(self, request, *args, **kwargs):
+        from sapl.materia.models import TipoProposicao
+        from .serializacao import serializar_template_do_tipo
+
+        tipos = TipoProposicao.objects.order_by('id')
+        if 'tipo' in request.query_params:
+            try:
+                tipos = tipos.filter(pk=int(request.query_params['tipo']))
+            except ValueError:
+                return Response({'detalhe': 'tipo deve ser inteiro'},
+                                status=status.HTTP_400_BAD_REQUEST)
+        return Response({'resultados': [
+            serializar_template_do_tipo(t, request) for t in tipos]})
+
+
+class TemplateArquivoView(IntegracaoHubView):
+    """Bytes do `.docx` do template. Só template de proposição: os de matéria,
+    norma e documento administrativo ficam fora da integração."""
+
+    def get(self, request, template_id, *args, **kwargs):
+        from sapl.base.models import DocumentTemplate
+        template = DocumentTemplate.objects.filter(
+            pk=template_id, tipo_conteudo='proposicao').first()
+        if template is None or not template.arquivo:
+            raise Http404
+        return FileResponse(
+            template.arquivo.open('rb'),
+            content_type='application/vnd.openxmlformats-officedocument.'
+                         'wordprocessingml.document')
+
+
+class TemplatesProposicaoPollView(PollView):
+    """Aviso de mudança de template — cursor de id, insert-only como a
+    tramitação. Cada item diz qual tipo reler (None = todos os sem template
+    próprio); o conteúdo vem da rota de templates."""
+
+    def get(self, request, *args, **kwargs):
+        from .models import MudancaTemplate
+        from .serializacao import serializar_mudanca_template
+
+        id_gt = self._id_gt(request)
+        if id_gt is None:
+            return Response({'detalhe': 'id_gt deve ser inteiro'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        itens = (MudancaTemplate.objects.filter(id__gt=id_gt)
+                 .order_by('id')[:self._limite(request)])
+        return self._resposta(itens, serializar_mudanca_template)

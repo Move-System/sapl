@@ -407,3 +407,50 @@ class BatimentoLaco(models.Model):
         from django.utils import timezone
         janela = max(3 * (self.tick_segundos or 15), 60)
         return (timezone.now() - self.visto_em).total_seconds() < janela
+
+
+class MudancaTemplate(models.Model):
+    """Registro de mudança de template de proposição — o aviso à integração.
+
+    Uma linha por save ou exclusão de `DocumentTemplate` de proposição, gravada
+    pelo receiver (o cadastro de template não muda). O hub lê por cursor de id,
+    como as demais fontes de poll: o SAPL não empurra nada (ADR-0004).
+
+    `tipo_proposicao_id` nulo = template genérico, que pode ser o resolvido de
+    qualquer tipo sem template próprio. Ids soltos, não FK, de propósito: a
+    linha da exclusão tem que sobreviver ao template excluído.
+
+    O id desta tabela também é a **versão** que a integração entrega por tipo
+    (a maior mudança que o afetou): cresce sempre, então uma versão atrasada
+    nunca passa por cima de uma mais nova, e continua certa quando o template
+    é excluído ou deixa de ser o padrão.
+    """
+
+    SALVO = 'salvo'
+    EXCLUIDO = 'excluido'
+
+    registrada_em = models.DateTimeField(
+        auto_now_add=True,
+        verbose_name=_('Registrada em'))
+
+    template_id = models.PositiveIntegerField(
+        verbose_name=_('Template'))
+
+    tipo_proposicao_id = models.PositiveIntegerField(
+        null=True, blank=True,
+        verbose_name=_('Tipo de proposição (vazio = genérico)'))
+
+    acao = models.CharField(
+        max_length=10,
+        choices=((SALVO, _('Salvo')), (EXCLUIDO, _('Excluído'))),
+        verbose_name=_('Ação'))
+
+    class Meta:
+        verbose_name = _('Mudança de Template de Proposição')
+        verbose_name_plural = _('Mudanças de Template de Proposição')
+        ordering = ('id',)
+        indexes = [models.Index(fields=['tipo_proposicao_id', 'id'])]
+
+    def __str__(self):
+        return 'Template %s %s (tipo %s)' % (
+            self.template_id, self.acao, self.tipo_proposicao_id or 'genérico')
