@@ -1763,6 +1763,25 @@ class CriarAutorAjaxView(PermissionRequiredMixin, FormView):
             }, status=500)
 
 
+def _variaveis_do_template(request, template):
+    """Contexto da tabela "Variáveis" na página do template de proposição
+    (AB#1613). Arquivo ilegível vira aviso na tabela, nunca erro na página."""
+    if template.tipo_conteudo != 'proposicao':
+        return {}
+    from sapl import variaveis_template as vt
+    try:
+        marcacoes = vt.marcacoes_do_template(template)
+    except Exception:
+        return {'variaveis_erro': True}
+    return {
+        'variaveis_template': vt.variaveis(template, marcacoes),
+        'variaveis_url': reverse('sapl.base:template_variaveis_salvar',
+                                 kwargs={'pk': template.pk}),
+        'variaveis_editavel': request.user.has_perm(
+            'base.change_documenttemplate'),
+    }
+
+
 class DocumentTemplateCrud(CrudAux):
     model = DocumentTemplate
     help_topic = 'template-documento'
@@ -1782,6 +1801,7 @@ class DocumentTemplateCrud(CrudAux):
 
         def get_context_data(self, **kwargs):
             context = super().get_context_data(**kwargs)
+            context.update(_variaveis_do_template(self.request, self.object))
             # Sempre adiciona link para editar via OnlyOffice
             context['onlyoffice_edit_url'] = reverse(
                 'sapl.base:template_onlyoffice_editor',
