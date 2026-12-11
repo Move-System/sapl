@@ -1,5 +1,8 @@
 import logging
 import hashlib
+import mimetypes
+import os
+import re
 import uuid
 
 from django.db import IntegrityError, transaction
@@ -14,17 +17,20 @@ from rest_framework.response import Response
 from rest_framework.throttling import UserRateThrottle
 from rest_framework.views import APIView
 
+from django.core.exceptions import ValidationError
 from django.core.files.base import ContentFile
 from django.http import FileResponse, Http404
 
-from sapl.base.models import Autor
+from sapl.base.models import AppConfig as BaseAppConfig, Autor
 from sapl.materia.forms import ProposicaoForm
 from sapl.materia.models import (MateriaLegislativa, Proposicao,
                                  Tramitacao)
-from sapl.utils import get_client_ip
+from sapl.utils import (gerar_hash_arquivo, get_client_ip,
+                        restringe_tipos_de_arquivo_txt, validar_arquivo)
 
 from .models import (AnexoProposicao, AssinaturaRecebida,
-                     DocumentoParaAssinatura, EventoRecebido)
+                     DocumentoParaAssinatura, DocumentoRecebido,
+                     EventoRecebido)
 from .serializacao import (_url_absoluta,
                            resolver_titular,
                            serializar_materia_assinada,
@@ -160,6 +166,238 @@ class RecepcaoProposicaoView(IntegracaoHubView):
         if erros is not None:
             corpo['erros'] = erros
         return Response(corpo, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
+
+
+HASH_SHA256 = re.compile(r'^[a-f0-9]{64}$')
+
+
+def _sha256_do_arquivo(arquivo):
+    sha = hashlib.sha256()
+    for bloco in arquivo.chunks():
+        sha.update(bloco)
+    arquivo.seek(0)
+    return sha.hexdigest()
+
+
+class RecepcaoDocumentoView(IntegracaoHubView):
+    """Recebe no rascunho o documento montado pelo app (AB#1619, spec do SAPL §10.1).
+
+    Grava o arquivo como texto original da proposição, fazendo o mesmo que o
+    ProposicaoForm faz quando a tela troca o arquivo (tipo_texto 'D'), sem passar
+    pelo form inteiro: o _salvar_coautores dele apagaria os coautores, que a
+    integração não conhece. Nenhum arquivo do core muda; o core só é importado.
+
+    A ordem das checagens é a da spec: a versão atrasada responde 200 antes de
+    olhar o estado, para nunca virar recusa no app. A proposição fica travada
+    (select_for_update) do começo ao fim, e duas versões entregues ao mesmo
+    tempo não se atropelam.
+    """
+
+    logger = logging.getLogger(__name__)
+    parser_classes = (MultiPartParser, FormParser)
+
+    # Mesmas mensagens do botão Enviar da tela (ProposicaoCrud.DetailView.get):
+    # a regra é uma só para a tela e para a integração.
+    MSG_JA_RECEBIDA = 'Proposição já foi enviada e recebida.'
+    MSG_JA_ENVIADA = 'Proposição já foi enviada.'
+
+    def post(self, request, proposicao_id, *args, **kwargs):
+        pedido, problema = self._ler_pedido(request)
+        if problema:
+            return self._erro(problema)
+
+        try:
+            with transaction.atomic():
+                return self._receber(request, proposicao_id, pedido)
+        except IntegrityError:
+            # Mesma chave ou mesma versão gravada por uma entrega concorrente:
+            # quem perdeu a corrida devolve o que quem ganhou gravou.
+            documento = DocumentoRecebido.objects.filter(
+                chave_idempotencia=pedido['chave']).first()
+            if documento is None:
+                raise
+            return Response(self._corpo(documento), status=status.HTTP_200_OK)
+
+    def _ler_pedido(self, request):
+        try:
+            chave = uuid.UUID(str(request.data.get('chave_idempotencia', '')))
+        except ValueError:
+            return None, 'chave_idempotencia ausente ou não é um UUID'
+        try:
+            versao = int(request.data.get('versao', ''))
+        except (TypeError, ValueError):
+            versao = 0
+        if versao < 1:
+            return None, 'versao ausente ou menor que 1'
+        hash_sha256 = str(request.data.get('hash_sha256', ''))
+        if not HASH_SHA256.match(hash_sha256):
+            return None, 'hash_sha256 ausente ou não é um sha256 em hexadecimal'
+        try:
+            autor_id = int(request.data.get('autor', ''))
+        except (TypeError, ValueError):
+            return None, 'autor ausente ou não é um id'
+        arquivo = request.FILES.get('arquivo')
+        if arquivo is None:
+            return None, 'arquivo ausente'
+        return {'chave': chave, 'versao': versao, 'hash_sha256': hash_sha256,
+                'autor_id': autor_id, 'arquivo': arquivo}, None
+
+    def _receber(self, request, proposicao_id, pedido):
+        proposicao = Proposicao.objects.select_for_update().filter(
+            pk=proposicao_id).first()
+        if proposicao is None:
+            return Response(
+                {'detalhe': 'proposição %s inexistente no SAPL' % proposicao_id},
+                status=status.HTTP_404_NOT_FOUND)
+
+        repetido = DocumentoRecebido.objects.filter(
+            chave_idempotencia=pedido['chave']).first()
+        if repetido:
+            return Response(self._corpo(repetido), status=status.HTTP_200_OK)
+
+        ultimo = proposicao.documentos_do_app.order_by('-versao').first()
+        if ultimo and pedido['versao'] <= ultimo.versao:
+            self.logger.info(
+                'integracao_hub: documento v%s da proposição %s chegou depois '
+                'da v%s — sem efeito', pedido['versao'], proposicao.pk,
+                ultimo.versao)
+            return Response(self._corpo(ultimo), status=status.HTTP_200_OK)
+
+        if proposicao.autor_id != pedido['autor_id']:
+            return self._erro(
+                'autor %s não é o autor da proposição %s — conferir o mapa de '
+                'identidade no hub' % (pedido['autor_id'], proposicao.pk))
+
+        if proposicao.data_envio:
+            return self._recusa(
+                proposicao,
+                'ja_recebida' if proposicao.data_recebimento else 'ja_enviada',
+                self.MSG_JA_RECEBIDA if proposicao.data_recebimento
+                else self.MSG_JA_ENVIADA)
+
+        arquivo = pedido['arquivo']
+        if _sha256_do_arquivo(arquivo) != pedido['hash_sha256']:
+            return self._erro('arquivo não corresponde ao hash_sha256 informado')
+        try:
+            validar_arquivo(arquivo, 'Texto Original')
+            restringe_tipos_de_arquivo_txt(arquivo)
+        except ValidationError as erro:
+            return self._erro('arquivo recusado: %s' % '; '.join(erro.messages))
+        finally:
+            arquivo.seek(0)
+
+        documento = self._gravar(request, proposicao, ultimo, pedido)
+        return Response(self._corpo(documento),
+                        status=status.HTTP_201_CREATED)
+
+    def _gravar(self, request, proposicao, ultimo, pedido):
+        texto_anterior = self._guardar_texto_editado_na_tela(proposicao, ultimo)
+
+        arquivo_antigo = proposicao.texto_original.name
+        proposicao.texto_articulado.all().delete()  # como o form no caminho 'D'
+        proposicao.texto_original.save(
+            self._nome_que_nao_sobrescreve(proposicao, pedido),
+            pedido['arquivo'], save=False)
+        if arquivo_antigo and arquivo_antigo != proposicao.texto_original.name:
+            storage = proposicao.texto_original.storage
+            transaction.on_commit(lambda: storage.delete(arquivo_antigo))
+
+        # O código do recibo, como o form: sem ele o "Receber Proposição" do
+        # protocolo não encontra a proposição pelo código.
+        if BaseAppConfig.attr('receber_recibo_proposicao'):
+            proposicao.hash_code = ''
+        else:
+            proposicao.hash_code = gerar_hash_arquivo(
+                proposicao.texto_original.path, str(proposicao.pk))
+        proposicao.user = request.user
+        proposicao.ip = get_client_ip(request)
+        proposicao.ultima_edicao = timezone.now()
+        proposicao.save()
+
+        documento = DocumentoRecebido.objects.create(
+            proposicao=proposicao,
+            chave_idempotencia=pedido['chave'],
+            versao=pedido['versao'],
+            hash_sha256=pedido['hash_sha256'],
+            texto_anterior=texto_anterior)
+        self.logger.info(
+            'integracao_hub: documento v%s gravado na proposição %s (hash %s, '
+            'texto anterior guardado: %s)', documento.versao, proposicao.pk,
+            documento.hash_sha256, texto_anterior is not None)
+        return documento
+
+    def _nome_que_nao_sobrescreve(self, proposicao, pedido):
+        """O nome do arquivo novo, nunca igual ao do texto que está gravado.
+
+        O campo usa OverwriteStorage, que apaga na hora o arquivo de mesmo
+        nome, fora da transação. Se algo falhasse depois da gravação, o banco
+        voltaria apontando para o nome antigo, mas com os bytes da versão
+        nova, e o texto anterior estaria perdido. Com nome diferente, o
+        antigo só sai do disco no commit (on_commit em _gravar).
+        """
+        nome = os.path.basename(pedido['arquivo'].name)
+        campo = proposicao.texto_original
+        if campo.name and campo.field.generate_filename(
+                proposicao, nome) == campo.name:
+            raiz, extensao = os.path.splitext(nome)
+            nome = '%s-v%s%s' % (raiz, pedido['versao'], extensao)
+        return nome
+
+    def _guardar_texto_editado_na_tela(self, proposicao, ultimo):
+        """Texto trocado pela tela depois da última versão do app vira anexo.
+
+        Decisão do Kemuel (11/12/2026, spec §10.1): a versão do app substitui,
+        como a tela permite, e o que o gabinete fez não se perde. O campo usa
+        OverwriteStorage: sem esta cópia, o arquivo anterior some.
+        """
+        conteudo = self._bytes_do_texto_original(proposicao)
+        if conteudo is None:
+            return None
+        hash_atual = hashlib.sha256(conteudo).hexdigest()
+        if ultimo and ultimo.hash_sha256 == hash_atual:
+            return None  # é a própria versão anterior do app: o app já a tem
+        extensao = os.path.splitext(proposicao.texto_original.name)[1]
+        nome = 'texto-anterior-%s%s' % (
+            timezone.localtime().strftime('%Y%m%d-%H%M'), extensao)
+        return AnexoProposicao.objects.create(
+            proposicao=proposicao,
+            arquivo=ContentFile(conteudo, name=nome),
+            nome_original=nome,
+            mime=mimetypes.guess_type(nome)[0] or '',
+            tamanho_bytes=len(conteudo),
+            hash_sha256=hash_atual)
+
+    def _bytes_do_texto_original(self, proposicao):
+        if not proposicao.texto_original:
+            return None
+        try:
+            with proposicao.texto_original.open('rb') as arquivo:
+                return arquivo.read()
+        except OSError:
+            # Registro aponta para arquivo que não está no disco: não há o que
+            # guardar, e isso não pode travar a versão nova.
+            self.logger.warning(
+                'integracao_hub: texto original da proposição %s não está no '
+                'disco (%s)', proposicao.pk, proposicao.texto_original.name)
+            return None
+
+    def _recusa(self, proposicao, codigo, mensagem):
+        conteudo = self._bytes_do_texto_original(proposicao)
+        return Response(
+            {'codigo': codigo, 'mensagem': mensagem,
+             'hash_atual': hashlib.sha256(conteudo).hexdigest()
+             if conteudo is not None else None},
+            status=status.HTTP_409_CONFLICT)
+
+    def _corpo(self, documento):
+        return {'proposicao_id': documento.proposicao_id,
+                'versao': documento.versao,
+                'hash_sha256': documento.hash_sha256,
+                'texto_anterior_guardado': documento.texto_anterior_id is not None}
+
+    def _erro(self, detalhe):
+        return Response({'detalhe': detalhe},
+                        status=status.HTTP_422_UNPROCESSABLE_ENTITY)
 
 
 class PollView(IntegracaoHubView):
