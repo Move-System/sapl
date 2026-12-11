@@ -296,8 +296,8 @@ class RecepcaoDocumentoView(IntegracaoHubView):
         arquivo_antigo = proposicao.texto_original.name
         proposicao.texto_articulado.all().delete()  # como o form no caminho 'D'
         proposicao.texto_original.save(
-            os.path.basename(pedido['arquivo'].name), pedido['arquivo'],
-            save=False)
+            self._nome_que_nao_sobrescreve(proposicao, pedido),
+            pedido['arquivo'], save=False)
         if arquivo_antigo and arquivo_antigo != proposicao.texto_original.name:
             storage = proposicao.texto_original.storage
             transaction.on_commit(lambda: storage.delete(arquivo_antigo))
@@ -325,6 +325,23 @@ class RecepcaoDocumentoView(IntegracaoHubView):
             'texto anterior guardado: %s)', documento.versao, proposicao.pk,
             documento.hash_sha256, texto_anterior is not None)
         return documento
+
+    def _nome_que_nao_sobrescreve(self, proposicao, pedido):
+        """O nome do arquivo novo, nunca igual ao do texto que está gravado.
+
+        O campo usa OverwriteStorage, que apaga na hora o arquivo de mesmo
+        nome, fora da transação. Se algo falhasse depois da gravação, o banco
+        voltaria apontando para o nome antigo, mas com os bytes da versão
+        nova, e o texto anterior estaria perdido. Com nome diferente, o
+        antigo só sai do disco no commit (on_commit em _gravar).
+        """
+        nome = os.path.basename(pedido['arquivo'].name)
+        campo = proposicao.texto_original
+        if campo.name and campo.field.generate_filename(
+                proposicao, nome) == campo.name:
+            raiz, extensao = os.path.splitext(nome)
+            nome = '%s-v%s%s' % (raiz, pedido['versao'], extensao)
+        return nome
 
     def _guardar_texto_editado_na_tela(self, proposicao, ultimo):
         """Texto trocado pela tela depois da última versão do app vira anexo.

@@ -158,6 +158,44 @@ def test_versao_maior_substitui(cliente_hub, app_config, rascunho):
 
 
 @pytest.mark.django_db(transaction=False)
+def test_mesmo_nome_de_arquivo_nao_sobrescreve_o_texto_gravado(
+        cliente_hub, app_config, rascunho):
+    entregar(cliente_hub, rascunho, PDF_V1, versao=1, nome='proposicao.pdf')
+    rascunho.refresh_from_db()
+    nome_v1 = rascunho.texto_original.name
+
+    resposta = entregar(cliente_hub, rascunho, PDF_V2, versao=2,
+                        nome='proposicao.pdf')
+
+    assert resposta.status_code == 201
+    rascunho.refresh_from_db()
+    assert rascunho.texto_original.name != nome_v1
+    assert rascunho.texto_original.name.endswith('proposicao-v2.pdf')
+    assert bytes_do_texto(rascunho) == PDF_V2
+
+
+@pytest.mark.django_db(transaction=False)
+def test_falha_depois_de_gravar_nao_perde_o_texto_anterior(
+        cliente_hub, app_config, rascunho, monkeypatch):
+    # OverwriteStorage apaga o arquivo de mesmo nome fora da transação: se o
+    # nome novo fosse igual, o rollback deixaria o registro apontando para os
+    # bytes da versão nova e o texto anterior sumiria. O atomic da view vira
+    # savepoint dentro do teste, e a falha desfaz o banco até ele.
+    entregar(cliente_hub, rascunho, PDF_V1, versao=1, nome='proposicao.pdf')
+
+    def quebra(*args, **kwargs):
+        raise RuntimeError('falha simulada depois da gravação do arquivo')
+
+    monkeypatch.setattr(DocumentoRecebido.objects, 'create', quebra)
+    with pytest.raises(RuntimeError):
+        entregar(cliente_hub, rascunho, PDF_V2, versao=2,
+                 nome='proposicao.pdf')
+
+    assert bytes_do_texto(rascunho) == PDF_V1
+    assert DocumentoRecebido.objects.get().versao == 1
+
+
+@pytest.mark.django_db(transaction=False)
 def test_proposicao_devolvida_recebe_a_versao_corrigida(
         cliente_hub, app_config, rascunho):
     rascunho.data_devolucao = timezone.now()  # devolver zera data_envio
