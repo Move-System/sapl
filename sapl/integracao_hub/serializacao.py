@@ -344,3 +344,79 @@ def serializar_materia_assinada(materia, request):
         'assinado_em': _iso(materia.assinado_em),
         'assinaturas': assinaturas,
     }
+
+
+# ── Template de proposição (AB#1613) ─────────────────────────────────────────
+
+def versao_template_do_tipo(tipo_id):
+    """Maior mudança que pode ter afetado o template resolvido do tipo: as do
+    próprio tipo e as do genérico. 0 enquanto nada mudou desde a subida."""
+    from django.db.models import Max, Q
+    from .models import MudancaTemplate
+    return (MudancaTemplate.objects
+            .filter(Q(tipo_proposicao_id=tipo_id)
+                    | Q(tipo_proposicao_id__isnull=True))
+            .aggregate(v=Max('id'))['v'] or 0)
+
+
+def serializar_template_do_tipo(tipo, request):
+    """O template que o SAPL usaria hoje para uma proposição deste tipo.
+
+    A escolha é a MESMA da tela (`DocumentTemplate.get_template_for`): o
+    específico ativo (padrão primeiro, depois o mais recente) e, na falta, o
+    genérico. O arquivo vai por referência, com o hash para o hub conferir.
+    """
+    from io import BytesIO
+
+    from sapl.base.models import DocumentTemplate
+    from sapl import variaveis_template as vt
+
+    corpo = {
+        'tipo': {'id': tipo.pk, 'descricao': tipo.descricao},
+        'versao': versao_template_do_tipo(tipo.pk),
+        'template': None,
+    }
+
+    template = DocumentTemplate.get_template_for('proposicao', tipo)
+    if template is None or not template.arquivo:
+        return corpo
+
+    try:
+        template.arquivo.open('rb')
+        try:
+            conteudo = template.arquivo.read()
+        finally:
+            template.arquivo.close()
+        marcacoes = vt.marcacoes_do_docx(BytesIO(conteudo))
+    except Exception as exc:  # noqa — arquivo sumido ou que não é .docx
+        logger.warning('integracao_hub: template %s ilegível (%s)',
+                       template.pk, exc)
+        corpo['erro'] = 'arquivo do template %s ilegível' % template.pk
+        return corpo
+
+    corpo['template'] = {
+        'id': template.pk,
+        'nome': template.nome,
+        'origem': 'especifico' if template.content_type_id else 'generico',
+        'atualizado_em': _iso(template.data_modificacao),
+        'hash_sha256': hashlib.sha256(conteudo).hexdigest(),
+        'tamanho_bytes': len(conteudo),
+        'arquivo': request.build_absolute_uri(reverse(
+            'integracao_hub_template_arquivo',
+            kwargs={'template_id': template.pk})),
+        # Marcações do arquivo + o que a Câmara configurou na página do
+        # template (obrigatória, ajuda). O template já é por tipo.
+        'variaveis': vt.variaveis(template, marcacoes),
+    }
+    return corpo
+
+
+def serializar_mudanca_template(mudanca):
+    return {
+        'id': mudanca.id,
+        'registrada_em': _iso(mudanca.registrada_em),
+        'template': mudanca.template_id,
+        # None = genérico: o hub relê todos os tipos sem template próprio.
+        'tipo_proposicao': mudanca.tipo_proposicao_id,
+        'acao': mudanca.acao,
+    }

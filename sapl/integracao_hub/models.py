@@ -186,6 +186,52 @@ class AnexoProposicao(models.Model):
         return '%s (%s)' % (self.nome_original, self.proposicao_id)
 
 
+class DocumentoRecebido(models.Model):
+    """Documento do app gravado como texto original do rascunho (AB#1619).
+
+    Uma linha por versão aceita, só inserção. Spec do SAPL §10.1: é por ela que a
+    rota responde à reentrega (mesma chave) e à versão atrasada (versão menor ou
+    igual à maior gravada), e é o hash dela que diz se alguém trocou o texto pela
+    tela depois da última versão do app.
+    """
+
+    proposicao = models.ForeignKey(
+        'materia.Proposicao',
+        on_delete=models.PROTECT,
+        related_name='documentos_do_app',
+        verbose_name=_('Proposição'))
+
+    chave_idempotencia = models.UUIDField(
+        unique=True,
+        verbose_name=_('Chave de Idempotência'))
+
+    versao = models.PositiveIntegerField(
+        verbose_name=_('Versão no app'))
+
+    hash_sha256 = models.CharField(
+        max_length=64,
+        verbose_name=_('SHA-256 do documento gravado'))
+
+    texto_anterior = models.ForeignKey(
+        AnexoProposicao,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='+',
+        verbose_name=_('Texto anterior guardado'))
+
+    recebido_em = models.DateTimeField(
+        auto_now_add=True,
+        verbose_name=_('Recebido em'))
+
+    class Meta:
+        verbose_name = _('Documento Recebido do App')
+        verbose_name_plural = _('Documentos Recebidos do App')
+        unique_together = (('proposicao', 'versao'),)
+
+    def __str__(self):
+        return 'v%s (%s)' % (self.versao, self.proposicao_id)
+
 
 class PassadaMaterializacao(models.Model):
     """Uma linha por passada do `materializar_pdfs_para_assinatura`.
@@ -407,3 +453,50 @@ class BatimentoLaco(models.Model):
         from django.utils import timezone
         janela = max(3 * (self.tick_segundos or 15), 60)
         return (timezone.now() - self.visto_em).total_seconds() < janela
+
+
+class MudancaTemplate(models.Model):
+    """Registro de mudança de template de proposição — o aviso à integração.
+
+    Uma linha por save ou exclusão de `DocumentTemplate` de proposição, gravada
+    pelo receiver (o cadastro de template não muda). O hub lê por cursor de id,
+    como as demais fontes de poll: o SAPL não empurra nada (ADR-0004).
+
+    `tipo_proposicao_id` nulo = template genérico, que pode ser o resolvido de
+    qualquer tipo sem template próprio. Ids soltos, não FK, de propósito: a
+    linha da exclusão tem que sobreviver ao template excluído.
+
+    O id desta tabela também é a **versão** que a integração entrega por tipo
+    (a maior mudança que o afetou): cresce sempre, então uma versão atrasada
+    nunca passa por cima de uma mais nova, e continua certa quando o template
+    é excluído ou deixa de ser o padrão.
+    """
+
+    SALVO = 'salvo'
+    EXCLUIDO = 'excluido'
+
+    registrada_em = models.DateTimeField(
+        auto_now_add=True,
+        verbose_name=_('Registrada em'))
+
+    template_id = models.PositiveIntegerField(
+        verbose_name=_('Template'))
+
+    tipo_proposicao_id = models.PositiveIntegerField(
+        null=True, blank=True,
+        verbose_name=_('Tipo de proposição (vazio = genérico)'))
+
+    acao = models.CharField(
+        max_length=10,
+        choices=((SALVO, _('Salvo')), (EXCLUIDO, _('Excluído'))),
+        verbose_name=_('Ação'))
+
+    class Meta:
+        verbose_name = _('Mudança de Template de Proposição')
+        verbose_name_plural = _('Mudanças de Template de Proposição')
+        ordering = ('id',)
+        indexes = [models.Index(fields=['tipo_proposicao_id', 'id'])]
+
+    def __str__(self):
+        return 'Template %s %s (tipo %s)' % (
+            self.template_id, self.acao, self.tipo_proposicao_id or 'genérico')

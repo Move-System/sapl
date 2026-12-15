@@ -16,3 +16,56 @@
     {% endif %}
   </div>
 {% endblock %}
+
+{% block detail_content %}
+  {{ block.super }}
+
+  {% if variaveis_erro %}
+    <div class="alert alert-warning mt-3">
+      {% trans 'Não foi possível ler o arquivo do template para listar as variáveis.' %}
+    </div>
+  {% elif variaveis_template is not None %}
+    <h2 class="legend mt-4">{% trans 'Variáveis' %}</h2>
+    <p class="text-muted">
+      {% blocktrans %}As marcações entre chaves encontradas no arquivo. Para criar uma variável, escreva a marcação no template (ex.: {justificativa}). O que for marcado como obrigatório e o texto de ajuda são usados pelo aplicativo ao montar o documento.{% endblocktrans %}
+    </p>
+    {% if variaveis_template %}
+      <form method="post" action="{{ variaveis_url }}">
+        {% csrf_token %}
+        <table class="table table-striped">
+          <thead>
+            <tr>
+              <th>{% trans 'Marcação' %}</th>
+              <th>{% trans 'Quem preenche' %}</th>
+              <th>{% trans 'Obrigatória' %}</th>
+              <th>{% trans 'Ajuda (aparece no aplicativo)' %}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for v in variaveis_template %}
+              <tr>
+                <td><code>{{ "{" }}{{ v.codigo }}{{ "}" }}</code></td>
+                <td>{% if v.origem == 'sapl' %}{% trans 'SAPL' %}{% else %}{% trans 'Aplicativo' %}{% endif %}</td>
+                <td>
+                  <input type="checkbox" name="obrigatoria_{{ v.codigo }}"
+                         {% if v.obrigatoria %}checked{% endif %}
+                         {% if not variaveis_editavel %}disabled{% endif %}>
+                </td>
+                <td>
+                  <input type="text" class="form-control" maxlength="300"
+                         name="ajuda_{{ v.codigo }}" value="{{ v.ajuda }}"
+                         {% if not variaveis_editavel %}disabled{% endif %}>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+        {% if variaveis_editavel %}
+          <button type="submit" class="btn btn-primary">{% trans 'Salvar variáveis' %}</button>
+        {% endif %}
+      </form>
+    {% else %}
+      <p>{% trans 'Nenhuma marcação no arquivo.' %}</p>
+    {% endif %}
+  {% endif %}
+{% endblock detail_content %}

@@ -625,6 +625,14 @@ class DocumentTemplate(models.Model):
         verbose_name=_('Padrão'),
         help_text=_('Se marcado, será o template padrão para este tipo de conteúdo'))
 
+    # Configuração das marcações do arquivo: {codigo: {"obrigatoria": bool,
+    # "ajuda": str}}. Editada na página do template; o que fica de fora vale como
+    # opcional e sem ajuda. Quem consome é a integração (AB#1613) — a criação de
+    # documento pelo SAPL não lê este campo.
+    variaveis = JSONField(
+        blank=True, default=dict,
+        verbose_name=_('Configuração das variáveis'))
+
     data_criacao = models.DateTimeField(
         auto_now_add=True,
         verbose_name=_('Data de Criação'))

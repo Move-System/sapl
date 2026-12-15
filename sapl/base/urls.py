@@ -12,7 +12,8 @@ from sapl.base.views import (AutorCrud, ConfirmarEmailView, TipoAutorCrud, get_e
                              DocumentTemplateCrud)
 from sapl.base.onlyoffice_template_views import (
     template_onlyoffice_editor, template_onlyoffice_config,
-    template_onlyoffice_download, template_onlyoffice_callback)
+    template_onlyoffice_download, template_onlyoffice_callback,
+    template_variaveis_salvar)
 from sapl.settings import MEDIA_URL, LOGOUT_REDIRECT_URL
 from .apps import AppConfig
 from .views import (LoginSapl, AlterarSenha, AppConfigCrud, CasaLegislativaCrud,
@@ -69,6 +70,8 @@ urlpatterns = [
         template_onlyoffice_download, name='template_onlyoffice_download'),
     url(r'^sistema/template-documento/(?P<pk>\d+)/onlyoffice/callback$',
         template_onlyoffice_callback, name='template_onlyoffice_callback'),
+    url(r'^sistema/template-documento/(?P<pk>\d+)/variaveis$',
+        template_variaveis_salvar, name='template_variaveis_salvar'),
 
     url(r'^sistema/guia-projeto/$', GuiaProjetoView.as_view(),
         name='guia_projeto'),
