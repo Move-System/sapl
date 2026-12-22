@@ -4,6 +4,7 @@ criados via OnlyOffice.
 """
 import logging
 import os
+import re
 from io import BytesIO
 
 from django.core.files.base import ContentFile
@@ -52,6 +53,91 @@ def criar_documento_padrao():
             _forcar_fonte_estilo(doc.styles[heading_style_name])
 
     return doc
+
+
+def _paragrafos_do_template(doc):
+    """Parágrafos onde as marcações são trocadas: corpo, tabelas, cabeçalho e
+    rodapé."""
+    yield from doc.paragraphs
+    for table in doc.tables:
+        for row in table.rows:
+            for cell in row.cells:
+                yield from cell.paragraphs
+    for section in doc.sections:
+        yield from section.header.paragraphs
+        yield from section.footer.paragraphs
+
+
+def _escrever_texto(w_t, texto):
+    """Grava `texto` no `w:t`. Quebra de linha e tabulação viram os elementos
+    próprios do Word, no mesmo run: dentro do `w:t` seriam só um espaço."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    atual = w_t
+    for i, parte in enumerate(re.split(r'(\r\n|\r|\n|\t)', texto)):
+        if i % 2:
+            novo = OxmlElement('w:tab' if parte == '\t' else 'w:br')
+            atual.addnext(novo)
+            atual = novo
+            continue
+        if i:
+            novo = OxmlElement('w:t')
+            atual.addnext(novo)
+            atual = novo
+        atual.text = parte
+        atual.set(qn('xml:space'), 'preserve')
+
+
+def _trocar_marcacoes(paragrafo, valores):
+    """
+    Troca cada marcação do parágrafo pelo valor, sem mexer no resto dele.
+
+    Atribuir `paragraph.text` recria o parágrafo num run só e apaga negrito,
+    fonte, tamanho e imagem. Aqui só o texto da marcação muda. O Word costuma
+    partir a marcação em vários runs ("{", "ementa", "}"): o valor entra no
+    run onde ela começa, com o formato dele, e o pedaço que sobrou nos outros
+    sai.
+
+    Args:
+        paragrafo: `docx.text.paragraph.Paragraph`
+        valores: dicionário {'{marcacao}': 'valor'}
+    """
+    from docx.oxml.ns import qn
+
+    # Quebra e tabulação entram como separador, para não juntar textos que no
+    # documento estão separados.
+    separadores = {qn('w:br'), qn('w:cr'), qn('w:tab')}
+    pedacos = []
+    for run in paragrafo.runs:
+        for filho in run._r:
+            if filho.tag == qn('w:t'):
+                pedacos.append((filho, filho.text or ''))
+            elif filho.tag in separadores:
+                pedacos.append((None, '\n'))
+
+    completo = ''.join(texto for _, texto in pedacos)
+    marcacao = re.compile('|'.join(re.escape(m) for m in valores))
+    achadas = list(marcacao.finditer(completo))
+    if not achadas:
+        return
+
+    inicio = 0
+    for w_t, texto in pedacos:
+        fim = inicio + len(texto)
+        if w_t is not None:
+            novo, pos = [], inicio
+            for m in achadas:
+                if m.end() <= inicio or m.start() >= fim:
+                    continue
+                novo.append(completo[pos:max(m.start(), pos)])
+                if m.start() >= inicio:
+                    novo.append(str(valores[m.group()] or ''))
+                pos = min(m.end(), fim)
+            if novo:
+                novo.append(completo[pos:fim])
+                _escrever_texto(w_t, ''.join(novo))
+        inicio = fim
 
 
 def criar_documento_com_template(tipo_conteudo, tipo_especifico, dados):
@@ -125,31 +211,8 @@ def criar_documento_com_template(tipo_conteudo, tipo_especifico, dados):
             except Exception as e:  # nunca impedir a criação do documento
                 logger.warning(f"Marcações do template {template.pk}: {e}")
 
-        # Substitui placeholders nos parágrafos
-        for paragraph in doc.paragraphs:
-            for placeholder, valor in placeholders.items():
-                if placeholder in paragraph.text:
-                    paragraph.text = paragraph.text.replace(placeholder, valor)
-
-        # Substitui placeholders nas tabelas
-        for table in doc.tables:
-            for row in table.rows:
-                for cell in row.cells:
-                    for paragraph in cell.paragraphs:
-                        for placeholder, valor in placeholders.items():
-                            if placeholder in paragraph.text:
-                                paragraph.text = paragraph.text.replace(placeholder, valor)
-
-        # Substitui placeholders no cabeçalho e rodapé
-        for section in doc.sections:
-            for header_para in section.header.paragraphs:
-                for placeholder, valor in placeholders.items():
-                    if placeholder in header_para.text:
-                        header_para.text = header_para.text.replace(placeholder, valor)
-            for footer_para in section.footer.paragraphs:
-                for placeholder, valor in placeholders.items():
-                    if placeholder in footer_para.text:
-                        footer_para.text = footer_para.text.replace(placeholder, valor)
+        for paragrafo in _paragrafos_do_template(doc):
+            _trocar_marcacoes(paragrafo, placeholders)
 
         # Salva em memória
         file_stream = BytesIO()
