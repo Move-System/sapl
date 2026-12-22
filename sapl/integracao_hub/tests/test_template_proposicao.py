@@ -1,5 +1,6 @@
 """AB#1613 — o SAPL disponibiliza à integração o template de cada tipo de
 proposição: arquivo, versão, variáveis e o aviso de mudança."""
+import base64
 import hashlib
 from io import BytesIO
 
@@ -8,6 +9,8 @@ from django.contrib.auth.models import Permission
 from django.contrib.contenttypes.models import ContentType
 from django.core.files.uploadedfile import SimpleUploadedFile
 from docx import Document
+from docx.oxml import OxmlElement
+from docx.shared import Pt
 from model_bakery import baker
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
@@ -19,6 +22,12 @@ from sapl.materia.models import TipoProposicao
 
 ROTA = '/api/integracao/templates-proposicao/'
 POLL = '/api/integracao/poll/templates-proposicao/'
+
+
+# PNG de 1x1, só para existir uma imagem no parágrafo.
+PNG = base64.b64decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGA'
+    'WjR9awAAAABJRU5ErkJggg==')
 
 
 def _docx(*paragrafos, cabecalho=None):
@@ -375,6 +384,142 @@ def test_template_de_materia_continua_como_antes():
 
     assert 'Ementa: Poda' in texto
     assert 'Outra: {qualquer}' in texto  # fora do card: nada muda
+
+
+def _docx_com_runs(*runs, **campos):
+    """Template de proposição com um parágrafo só, em pedaços formatados:
+    (texto, negrito)."""
+    doc = Document()
+    p = doc.add_paragraph()
+    for texto, negrito in runs:
+        run = p.add_run(texto)
+        run.bold = negrito
+        run.font.name = 'Arial'
+        run.font.size = Pt(13)
+    buf = BytesIO()
+    doc.save(buf)
+    tipo = _tipo('Indicação')
+    _template(tipo, buf.getvalue(), **campos)
+    return tipo
+
+
+def _criar(tipo, descricao='Tapa-buraco', conteudo='proposicao'):
+    from sapl.utils_template import criar_documento_com_template
+    return Document(criar_documento_com_template(
+        conteudo, tipo, {'titulo': 'T', 'descricao': descricao}))
+
+
+def _formatos(paragrafo):
+    return [(r.text, r.bold, r.font.name, r.font.size)
+            for r in paragrafo.runs if r.text]
+
+
+@pytest.mark.django_db(transaction=False)
+def test_troca_mantem_a_formatacao_do_paragrafo():
+    tipo = _docx_com_runs(
+        ('I N D I C O', True), (' o serviço de {ementa}, {onde}.', None))
+
+    p = _criar(tipo).paragraphs[0]
+
+    assert _formatos(p) == [
+        ('I N D I C O', True, 'Arial', Pt(13)),
+        (' o serviço de Tapa-buraco, .', None, 'Arial', Pt(13))]
+
+
+@pytest.mark.django_db(transaction=False)
+def test_marcacao_partida_pelo_word_sai_com_o_formato_de_onde_comeca():
+    tipo = _docx_com_runs(
+        ('Assunto: ', None), ('{eme', True), ('nta', None), ('} (fim)', None))
+
+    p = _criar(tipo).paragraphs[0]
+
+    assert _formatos(p) == [
+        ('Assunto: ', None, 'Arial', Pt(13)),
+        ('Tapa-buraco', True, 'Arial', Pt(13)),
+        (' (fim)', None, 'Arial', Pt(13))]
+
+
+@pytest.mark.django_db(transaction=False)
+def test_varias_marcacoes_no_mesmo_pedaco():
+    tipo = _docx_com_runs(('{ementa} / {onde} / {ementa}', True),)
+
+    p = _criar(tipo).paragraphs[0]
+
+    assert _formatos(p) == [
+        ('Tapa-buraco /  / Tapa-buraco', True, 'Arial', Pt(13))]
+
+
+@pytest.mark.django_db(transaction=False)
+def test_ementa_com_quebra_de_linha_continua_em_linhas():
+    tipo = _docx_com_runs(('Ementa: {ementa}.', True),)
+
+    p = _criar(tipo, 'linha 1\nlinha 2').paragraphs[0]
+
+    assert p.text == 'Ementa: linha 1\nlinha 2.'
+    assert [r.bold for r in p.runs] == [True]
+
+
+@pytest.mark.django_db(transaction=False)
+def test_sem_ementa_a_marcacao_sai_em_branco():
+    tipo = _docx_com_runs(('Ementa: {ementa}.', None),)
+
+    assert _criar(tipo, None).paragraphs[0].text == 'Ementa: .'
+
+
+@pytest.mark.django_db(transaction=False)
+def test_quebra_de_pagina_gravada_pelo_word_nao_esconde_a_marcacao():
+    doc = Document()
+    r = doc.add_paragraph().add_run('{eme')
+    r._r.append(OxmlElement('w:lastRenderedPageBreak'))
+    resto = OxmlElement('w:t')
+    resto.text = 'nta}'
+    r._r.append(resto)
+    buf = BytesIO()
+    doc.save(buf)
+    tipo = _tipo('Indicação')
+    _template(tipo, buf.getvalue())
+
+    assert _criar(tipo).paragraphs[0].text == 'Tapa-buraco'
+
+
+@pytest.mark.django_db(transaction=False)
+def test_troca_nao_apaga_imagem_do_paragrafo():
+    doc = Document()
+    p = doc.add_paragraph()
+    p.add_run().add_picture(BytesIO(PNG), width=Pt(10))
+    p.add_run('{ementa}')
+    buf = BytesIO()
+    doc.save(buf)
+    tipo = _tipo('Indicação')
+    _template(tipo, buf.getvalue())
+
+    p = _criar(tipo).paragraphs[0]
+
+    assert p.text == 'Tapa-buraco'
+    assert len(p._p.xpath('.//w:drawing')) == 1
+
+
+@pytest.mark.django_db(transaction=False)
+def test_troca_mantem_a_formatacao_em_tabela_cabecalho_e_rodape():
+    doc = Document()
+    alvos = [doc.add_table(rows=1, cols=1).cell(0, 0).paragraphs[0],
+             doc.sections[0].header.paragraphs[0],
+             doc.sections[0].footer.paragraphs[0]]
+    for p in alvos:
+        p.add_run('Fixo ').bold = True
+        p.add_run('{ementa}').italic = True
+    buf = BytesIO()
+    doc.save(buf)
+    tipo = _tipo('Indicação')
+    _template(tipo, buf.getvalue())
+
+    doc = _criar(tipo)
+
+    for p in (doc.tables[0].cell(0, 0).paragraphs[0],
+              doc.sections[0].header.paragraphs[0],
+              doc.sections[0].footer.paragraphs[0]):
+        assert [(r.text, r.bold, r.italic) for r in p.runs] == [
+            ('Fixo ', True, None), ('Tapa-buraco', None, True)]
 
 
 def _operador_de_template():
